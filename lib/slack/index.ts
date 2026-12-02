@@ -7,6 +7,12 @@
 
 import { WebClient } from "@slack/web-api";
 import { toSlackChannelName } from "@/lib/utils/koreanToRoman";
+import {
+  mirrorInBackground,
+  recallProjectTitle,
+  rememberProjectTitle,
+  slackToRecordsContent,
+} from "@/lib/records/mirror";
 
 let slackClient: WebClient | null = null;
 
@@ -33,6 +39,59 @@ function initSlackClient(): WebClient | null {
     }
   }
   return slackClient;
+}
+
+/** 「채널」 수신함 프로젝트 제목: 채널 생성 때 정한 고객 업체명, 없으면 슬랙 채널 이름 */
+async function resolveRecordsTitle(channelId: string): Promise<string> {
+  const known = recallProjectTitle(channelId);
+  if (known) return known;
+  try {
+    const client = initSlackClient();
+    const info = await client?.conversations.info({ channel: channelId });
+    const name = info?.channel?.name;
+    if (name) {
+      rememberProjectTitle(channelId, name);
+      return name;
+    }
+  } catch {
+    // 이름을 못 찾으면 채널 ID를 제목으로 쓴다.
+  }
+  return channelId;
+}
+
+/** files.uploadV2 결과에서 슬랙 ts(없으면 파일 ID)를 찾는다. */
+function pickUploadTs(result: unknown, channelId: string): string | null {
+  const file = (result as { files?: { files?: { id?: string; shares?: Record<string, Record<string, { ts?: string }[]>> }[] }[] })
+    ?.files?.[0]?.files?.[0];
+  if (!file) return null;
+  for (const scope of ["public", "private"]) {
+    const ts = file.shares?.[scope]?.[channelId]?.[0]?.ts;
+    if (typeof ts === "string" && ts) return ts;
+  }
+  return typeof file.id === "string" && file.id ? file.id : null;
+}
+
+/** 슬랙에 올린 파일을 수신함에도 같은 바이트로 올린다(슬랙 업로드 성공 뒤에만 부른다). */
+async function mirrorUploadedFile(params: {
+  channelId: string;
+  result: unknown;
+  buffer: Buffer;
+  fileName: string;
+  title: string;
+  text?: string;
+}): Promise<void> {
+  const ts = pickUploadTs(params.result, params.channelId);
+  if (!ts) return;
+  await mirrorInBackground(async () => ({
+    group: "client",
+    channelId: params.channelId,
+    ts,
+    projectTitle: await resolveRecordsTitle(params.channelId),
+    kind: "파일",
+    title: params.title,
+    text: params.text,
+    files: [{ name: params.fileName, bytes: params.buffer }],
+  }));
 }
 
 /**
@@ -107,11 +166,13 @@ export async function createSubmissionChannel(params: {
 
     const channelName = generateChannelName(params.clientName);
     console.log(`🔄 [Slack] 생성할 채널 이름: ${channelName}`);
+    const recordsTitle = params.clientName.trim() || params.userName;
 
     // 기존 채널 확인
     const existingChannel = await findChannelByName(channelName);
     if (existingChannel) {
       console.log(`✅ [Slack] 기존 채널 사용: ${channelName} (${existingChannel})`);
+      rememberProjectTitle(existingChannel, recordsTitle);
       return existingChannel;
     }
 
@@ -126,6 +187,7 @@ export async function createSubmissionChannel(params: {
     }
 
     const channelId = result.channel.id;
+    rememberProjectTitle(channelId, recordsTitle);
 
     // 관리자들을 채널에 초대
     const adminEmails = process.env.SLACK_ADMIN_EMAILS;
@@ -158,6 +220,7 @@ export async function createSubmissionChannel(params: {
 
     await postMessage({
       channelId,
+      kind: "자료 제출",
       text: `📋 새 클라이언트 자료 제출${mentionText}`,
       blocks: [
         {
@@ -213,6 +276,8 @@ export async function postMessage(params: {
   channelId: string;
   text: string;
   blocks?: unknown[];
+  /** 「채널」 수신함 칩 문구(20자 이내). 없으면 「알림」 */
+  kind?: string;
 }): Promise<boolean> {
   try {
     const client = initSlackClient();
@@ -227,6 +292,23 @@ export async function postMessage(params: {
     if (!result.ok) throw new Error("메시지 전송 실패");
 
     console.log(`✅ 슬랙 메시지 전송 성공: ${params.channelId}`);
+
+    // 「채널」 수신함에도 같은 내용을 보낸다. 실패해도 슬랙 흐름은 그대로.
+    const sentChannel =
+      typeof result.channel === "string" && result.channel
+        ? result.channel
+        : params.channelId;
+    if (typeof result.ts === "string" && result.ts) {
+      const ts = result.ts;
+      await mirrorInBackground(async () => ({
+        group: "client",
+        channelId: sentChannel,
+        ts,
+        projectTitle: await resolveRecordsTitle(sentChannel),
+        kind: params.kind ?? "알림",
+        ...slackToRecordsContent(params.text, params.blocks),
+      }));
+    }
     return true;
   } catch (error) {
     console.error("슬랙 메시지 전송 실패:", error);
@@ -264,6 +346,14 @@ export async function uploadSensitiveFileToSlack(params: {
 
     if (result.ok) {
       console.log(`✅ [Slack] 민감 파일 업로드 성공: ${params.title}`);
+      await mirrorUploadedFile({
+        channelId: params.channelId,
+        result,
+        buffer: params.buffer,
+        fileName: params.fileName,
+        title: params.title,
+        text: params.userName ? `${params.title} - ${params.userName}` : undefined,
+      });
       return true;
     } else {
       console.error(`❌ [Slack] 민감 파일 업로드 실패:`, result);
@@ -316,6 +406,13 @@ export async function uploadFileToSlackFromUrl(params: {
 
     if (result.ok) {
       console.log(`✅ 파일 업로드 성공: ${params.title}`);
+      await mirrorUploadedFile({
+        channelId: params.channelId,
+        result,
+        buffer: fileContent,
+        fileName: finalFileName,
+        title: params.title,
+      });
       return true;
     }
     return false;
@@ -410,7 +507,7 @@ export async function pushSubmissionToSlack(params: {
     ],
   });
 
-  return postMessage({ channelId, text: "📋 제출 정보", blocks });
+  return postMessage({ channelId, kind: "제출 정보", text: "📋 제출 정보", blocks });
 }
 
 export default {
