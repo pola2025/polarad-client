@@ -129,6 +129,7 @@ export async function PUT(request: NextRequest) {
         userName: userInfo.name,
         userEmail: userInfo.email,
         userPhone: userInfo.phone,
+        userId: user.userId,
       });
 
       if (slackChannelId) {
